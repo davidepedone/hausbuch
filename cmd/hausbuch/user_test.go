@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -164,5 +165,36 @@ func TestUserSetPasswordRejectsACommonPassword(t *testing.T) {
 	}
 	if _, err := store.Authenticate(context.Background(), "anna", "spoon kettle garden", "192.0.2.1"); err != nil {
 		t.Errorf("the refused password replaced the old one: %v", err)
+	}
+}
+
+func TestUserUnlockAddress(t *testing.T) {
+	for _, tc := range []struct{ locked, given string }{
+		{"192.0.2.1", "192.0.2.1"},
+		{"2001:db8:1:2::7", "2001:db8:1:2:ffff::1"},
+		{"2001:db8:1:2::7", "2001:db8:1:2::/64"},
+	} {
+		store := newStore(t)
+		userCmd(t, store, "spoon kettle garden\n", "add", "anna", "Anna")
+		key, _ := netip.ParseAddr(tc.locked)
+		for range 20 {
+			_, _ = store.Authenticate(context.Background(), "nobody", "wrong", user.AddressKey(key))
+		}
+		if _, err := store.Authenticate(context.Background(), "anna", "spoon kettle garden", user.AddressKey(key)); err == nil {
+			t.Fatalf("%s not locked after 20 failures", tc.locked)
+		}
+		if code, _, stderr := userCmd(t, store, "", "unlock-address", tc.given); code != 0 {
+			t.Fatalf("unlock-address %s: exit %d: %s", tc.given, code, stderr)
+		}
+		if _, err := store.Authenticate(context.Background(), "anna", "spoon kettle garden", user.AddressKey(key)); err != nil {
+			t.Errorf("right password from %s right after unlock-address %s: %v", tc.locked, tc.given, err)
+		}
+	}
+}
+
+func TestUserUnlockInvalidAddress(t *testing.T) {
+	store := newStore(t)
+	if code, _, stderr := userCmd(t, store, "", "unlock-address", "anna"); code != 1 || !strings.Contains(stderr, "not a valid address") {
+		t.Errorf("unlock-address with no address: exit %d, %q", code, stderr)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // logged is the server's log while a test runs.
@@ -140,4 +141,22 @@ func TestAccountChangesLogged(t *testing.T) {
 	changeTo(b, "lemon chair river clouds")
 	mustLog(t, l, "password changed", "user=anna")
 	mustNotLog(t, l, "lemon chair river clouds", "spoon kettle garden")
+}
+
+func TestAddressLockLogged(t *testing.T) {
+	app := newApp(t)
+	advance := limitedApp(app)
+	l := captureLog(t)
+	b := app.browser()
+	b.from = "198.51.100.7"
+	for i := range 20 {
+		if i == requestLimit/2 {
+			advance(time.Minute) // under the request limit
+		}
+		b.signIn("guessed name", "wrong kettle garden")
+	}
+	mustLog(t, l, "sign-in address lock started", "address=198.51.100.7")
+	if line := l.line("sign-in address lock started"); strings.Contains(line, "guessed name") || strings.Contains(line, "user=") {
+		t.Errorf("the address lock line names a username:\n%s", line)
+	}
 }

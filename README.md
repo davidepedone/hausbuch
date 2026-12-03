@@ -49,7 +49,7 @@ The image reports its health to Docker by itself (`/hausbuch healthcheck`, calli
 | `HAUSBUCH_PANTRY_LEAD_DAYS` | the same for the pantry | `7` |
 | `HAUSBUCH_SUPPLIES_LEAD_DAYS` | the same for household supplies | `7` |
 | `HAUSBUCH_URL` | the address users open, such as `https://home.example.org`; with an HTTPS address users can sign in with passkeys (see [Passkeys](#passkeys)) and receive [notifications](#notifications), and `user link` prints whole links | none: passwords only |
-| `HAUSBUCH_TRUSTED_PROXIES` | the reverse proxies in front of hausbuch, as addresses or ranges separated by commas, such as `172.16.0.0/12` for one in a Docker network; their `X-Forwarded-For` header gives the client's address, which the request limit, the sign-in lock and the log go by. Set it behind a proxy, or every request counts as coming from the proxy | none: the connection's address |
+| `HAUSBUCH_TRUSTED_PROXIES` | the reverse proxies in front of hausbuch, as addresses or ranges separated by commas, such as `172.16.0.0/12` for one in a Docker network; their `X-Forwarded-For` header gives the client's address, which the request limit, the sign-in locks and the log go by. Set it behind a proxy, or every request counts as coming from the proxy, and 20 failed sign-ins from anyone lock everyone out of password sign-in for an hour | none: the connection's address |
 | `TZ` | time zone dates are shown in, such as `Europe/Rome`; it also decides when a day's copy is due and when an item has expired | `UTC` |
 
 ### Accounts
@@ -64,6 +64,7 @@ docker exec -it hausbuch /hausbuch user set-password anna
 docker exec -it hausbuch /hausbuch user disable anna             # also signs them out everywhere
 docker exec -it hausbuch /hausbuch user enable anna
 docker exec -it hausbuch /hausbuch user unlock anna              # after 3 wrong passwords in a row from one address
+docker exec -it hausbuch /hausbuch user unlock-address 192.0.2.1 # after 20 failed sign-ins from that address
 docker exec -it hausbuch /hausbuch user link anna                # a one-time sign-in link
 ```
 
@@ -76,6 +77,10 @@ don't expire, and the rules apply only when a password is set, so existing ones 
 
 After 3 wrong passwords in a row from one address, a username is locked from that address for 15 minutes, even with
 the right password; its user can still sign in from elsewhere. `user unlock` lifts the locks from every address.
+
+After 20 failed sign-ins from one address within an hour, whatever usernames were tried, that address can't sign in
+with a password for an hour, even with the right one. Passkeys and sign-in links still work from there. The log names
+the address when the lock starts; `user unlock-address` lifts it, given that address or, for IPv6, its `/64`.
 
 `user link` prints a link that signs the account in once, within 15 minutes; printing another one makes the earlier
 one invalid. Pass it on to set up a passkey on a new phone, or to get someone back in without resetting their
@@ -123,7 +128,7 @@ told to try again in a minute. At most 2 passwords are checked at a time, so tha
 server's memory; one that waits more than 5 seconds is told to try again. An IPv6 address counts as its `/64`.
 
 The container's log (`docker logs hausbuch`) has a line for every sign-in and failed sign-in, with the method, the
-account and the address; for a lock starting; for requests refused by either limit; for a sign-in link that wasn't
+account and the address; for a lock of a username or of an address starting; for requests refused by either limit; for a sign-in link that wasn't
 valid; and for passkeys added or removed and passwords changed. It never holds passwords or link tokens, nor usernames
 typed that match no account. Addresses are personal data: keep the log's size limited, as the `logging` options of
 [`docker-compose.yml`](docker-compose.yml) do.

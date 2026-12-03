@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-webauthn/webauthn/webauthn"
 
@@ -432,5 +433,49 @@ func TestSignInLockIsPerAddress(t *testing.T) {
 	}
 	if r := anna.signIn("anna", "spoon kettle garden"); r.StatusCode != http.StatusSeeOther {
 		t.Errorf("right password from another address: %d, want %d", r.StatusCode, http.StatusSeeOther)
+	}
+}
+
+// failFrom makes 20 sign-ins from b fail with usernames matching no account, locking its address, while keeping under
+// the request limit.
+func failFrom(b *browser, advance func(time.Duration)) {
+	b.app.t.Helper()
+	for i := range 20 {
+		if i%(requestLimit/2) == 0 {
+			advance(time.Minute)
+		}
+		if r := b.signIn("guess", "wrong"); r.StatusCode != http.StatusUnauthorized {
+			b.app.t.Fatalf("failed sign-in %d: %d, want %d", i+1, r.StatusCode, http.StatusUnauthorized)
+		}
+	}
+}
+
+func TestAddressLockSharedByIPv6Block(t *testing.T) {
+	app := newApp(t)
+	advance := limitedApp(app)
+	app.addUser("anna", "Anna", "spoon kettle garden")
+	stranger, neighbour, other := app.browser(), app.browser(), app.browser()
+	stranger.from, neighbour.from, other.from = "2001:db8:1:2::1", "2001:db8:1:2:ffff::9", "2001:db8:1:3::1"
+	failFrom(stranger, advance)
+	r := neighbour.signIn("anna", "spoon kettle garden")
+	if r.StatusCode != http.StatusUnauthorized {
+		t.Errorf("right password from the locked /64: %d, want %d", r.StatusCode, http.StatusUnauthorized)
+	}
+	mustContain(t, r.body, "Invalid username or password.")
+	if r := other.signIn("anna", "spoon kettle garden"); r.StatusCode != http.StatusSeeOther {
+		t.Errorf("right password from another /64: %d, want %d", r.StatusCode, http.StatusSeeOther)
+	}
+}
+
+func TestLinkWorksFromALockedAddress(t *testing.T) {
+	app := newApp(t)
+	advance := limitedApp(app)
+	app.addUser("anna", "Anna", "spoon kettle garden")
+	b := app.browser()
+	b.from = "198.51.100.7"
+	failFrom(b, advance)
+	advance(time.Minute)
+	if r := b.post(app.link("anna"), nil); r.StatusCode != http.StatusSeeOther || r.Header.Get("Location") != "/" {
+		t.Fatalf("sign-in link from a locked address: %s %s", r.Status, r.Header.Get("Location"))
 	}
 }
