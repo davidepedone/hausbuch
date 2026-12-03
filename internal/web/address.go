@@ -7,6 +7,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	"github.com/davidepedone/hausbuch/internal/user"
 )
 
 var errTrustedProxies = errors.New("HAUSBUCH_TRUSTED_PROXIES must list addresses or ranges such as 172.16.0.0/12, separated by commas")
@@ -59,15 +61,5 @@ func (s *server) address(r *http.Request) string {
 			a = f.Unmap()
 		}
 	}
-	return addressKey(a)
-}
-
-// addressKey is the IPv4 address, or the /64 an IPv6 address belongs to, which a single home or server usually gets
-// whole.
-func addressKey(a netip.Addr) string {
-	if a.Is4() {
-		return a.String()
-	}
-	p, _ := a.WithZone("").Prefix(64)
-	return p.String()
+	return user.AddressKey(a)
 }

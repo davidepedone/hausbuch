@@ -332,11 +332,14 @@ func TestPasskeysInTheBrowser(t *testing.T) {
 			chromedp.WaitVisible("[role=search]", chromedp.ByQuery),
 			chromedp.Location(&afterSignIn),
 
-			// Locked username.
+			// Locked username, and the browser's own address locked too.
 			signOut,
 			act(func() error {
 				for range 3 {
 					_, _ = a.users.Authenticate(ctx, "anna", "wrong", "192.0.2.1")
+				}
+				for range 20 {
+					_, _ = a.users.Authenticate(ctx, "guess", "wrong", "127.0.0.1")
 				}
 				return nil
 			}),

@@ -85,13 +85,32 @@ const (
 	lockDuration     = 15 * time.Minute
 )
 
+// Address lock: after maxAddressFailures failed password sign-ins from one address within addressLockDuration,
+// whatever usernames were tried, that address is refused password sign-ins for addressLockDuration.
+const (
+	maxAddressFailures  = 20
+	addressLockDuration = time.Hour
+)
+
 // lockedUntilColumn is the end of an account's latest lock from any address, as a column of a query on app_user u.
 const lockedUntilColumn = "(SELECT MAX(f.locked_until) FROM sign_in_failure f WHERE f.username_key = u.username_key)"
 
 // Authenticate returns the enabled account with that username and password, unless the username is locked from
-// address, counting wrong passwords towards that lock. Every failure is ErrBadCredentials, so callers can't tell an
-// unknown username, a wrong password, a disabled account or a lock apart.
+// address or address is locked, counting failures towards those locks. Every failure is ErrBadCredentials, so callers
+// can't tell an unknown username, a wrong password, a disabled account or a lock apart.
 func (s *Store) Authenticate(ctx context.Context, username, password, address string) (User, error) {
+	var locked bool
+	if err := s.DB.QueryRowContext(ctx,
+		"SELECT EXISTS (SELECT 1 FROM sign_in_address_lock WHERE address = ? AND locked_until > ?)",
+		address, s.Now().Unix()).Scan(&locked); err != nil {
+		return User{}, err
+	}
+	if locked {
+		// No password check: it would only cost time, and the lock says nothing about any account. Not counted, so
+		// that attempts during the lock don't extend it.
+		slog.Warn("sign-in failed", "method", "password", "reason", "address locked", "address", address)
+		return User{}, ErrBadCredentials
+	}
 	key := usernameKey(username)
 	row := s.DB.QueryRowContext(ctx,
 		"SELECT id, username, display_name, disabled, password_hash FROM app_user WHERE username_key = ?", key)
@@ -102,6 +121,17 @@ func (s *Store) Authenticate(ctx context.Context, username, password, address st
 		// Hash anyway, so an unknown username takes as long to refuse as a wrong password. It leaves no row behind,
 		// so the failures table can't be filled with made-up names.
 		if _, err := checkPassword(ctx, dummyHash, password); err != nil {
+			return User{}, err
+		}
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return User{}, err
+		}
+		defer func() { _ = tx.Rollback() }() // a no-op after Commit
+		if err := addressFailure(ctx, tx, address, s.Now()); err != nil {
+			return User{}, err
+		}
+		if err := tx.Commit(); err != nil {
 			return User{}, err
 		}
 		// Not what was typed: a username field often gets a password typed in the wrong place.
@@ -134,6 +164,12 @@ func (s *Store) Authenticate(ctx context.Context, username, password, address st
 	switch {
 	case lockedUntil.Valid && lockedUntil.Int64 > now.Unix():
 		// Attempts during a lock don't extend it: it ends lockDuration after the failure that started it.
+		if err := addressFailure(ctx, tx, address, now); err != nil {
+			return User{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return User{}, err
+		}
 		failed("locked", u.Username, address)
 		return User{}, ErrBadCredentials
 	case !ok:
@@ -153,6 +189,9 @@ func (s *Store) Authenticate(ctx context.Context, username, password, address st
 				last_failure_at = excluded.last_failure_at`, key, address, failures, lock, now.Unix()); err != nil {
 			return User{}, err
 		}
+		if err := addressFailure(ctx, tx, address, now); err != nil {
+			return User{}, err
+		}
 		if err := tx.Commit(); err != nil {
 			return User{}, err
 		}
@@ -162,6 +201,12 @@ func (s *Store) Authenticate(ctx context.Context, username, password, address st
 		}
 		return User{}, ErrBadCredentials
 	case u.Disabled:
+		if err := addressFailure(ctx, tx, address, now); err != nil {
+			return User{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return User{}, err
+		}
 		failed("disabled", u.Username, address)
 		return User{}, ErrBadCredentials
 	}
@@ -174,6 +219,32 @@ func (s *Store) Authenticate(ctx context.Context, username, password, address st
 	}
 	slog.Info("signed in", "method", "password", "user", u.Username, "address", address)
 	return u, nil
+}
+
+// addressFailure records a failed password sign-in from address, locking it on the maxAddressFailures-th failure within
+// addressLockDuration.
+func addressFailure(ctx context.Context, tx *sql.Tx, address string, now time.Time) error {
+	if _, err := tx.ExecContext(ctx, "INSERT INTO sign_in_address_failure (address, failed_at) VALUES (?, ?)",
+		address, now.Unix()); err != nil {
+		return err
+	}
+	var failures int
+	if err := tx.QueryRowContext(ctx,
+		"SELECT count(*) FROM sign_in_address_failure WHERE address = ? AND failed_at > ?",
+		address, now.Add(-addressLockDuration).Unix()).Scan(&failures); err != nil {
+		return err
+	}
+	if failures < maxAddressFailures {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO sign_in_address_lock (address, locked_until) VALUES (?, ?)
+		ON CONFLICT (address) DO UPDATE SET locked_until = excluded.locked_until`,
+		address, now.Add(addressLockDuration).Unix()); err != nil {
+		return err
+	}
+	slog.Warn("sign-in address lock started", "address", address)
+	return nil
 }
 
 // failed logs a password sign-in refused for reason.
@@ -195,12 +266,36 @@ func (s *Store) Unlock(ctx context.Context, username string) error {
 	return err
 }
 
-// DeleteStaleFailures removes the failed sign-ins that no longer count: not locking, and older than lockDuration.
+// UnlockAddress lifts the lock of address, a key made by AddressKey, and forgets its failed sign-ins.
+func (s *Store) UnlockAddress(ctx context.Context, address string) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }() // a no-op after Commit
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sign_in_address_lock WHERE address = ?", address); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM sign_in_address_failure WHERE address = ?", address); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// DeleteStaleFailures removes the failed sign-ins that no longer count: not locking, and older than lockDuration, or
+// than addressLockDuration for the address lock; and the address locks that have ended.
 func (s *Store) DeleteStaleFailures(ctx context.Context) error {
 	now := s.Now()
-	_, err := s.DB.ExecContext(ctx,
+	if _, err := s.DB.ExecContext(ctx,
 		"DELETE FROM sign_in_failure WHERE coalesce(locked_until, 0) <= ? AND last_failure_at <= ?",
-		now.Unix(), now.Add(-lockDuration).Unix())
+		now.Unix(), now.Add(-lockDuration).Unix()); err != nil {
+		return err
+	}
+	if _, err := s.DB.ExecContext(ctx, "DELETE FROM sign_in_address_failure WHERE failed_at <= ?",
+		now.Add(-addressLockDuration).Unix()); err != nil {
+		return err
+	}
+	_, err := s.DB.ExecContext(ctx, "DELETE FROM sign_in_address_lock WHERE locked_until <= ?", now.Unix())
 	return err
 }
 
