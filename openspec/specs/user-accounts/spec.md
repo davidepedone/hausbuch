@@ -65,6 +65,52 @@ survive a restart and SHALL be liftable from the command line, for every address
 - **WHEN** a username is locked from one or more addresses and the `user unlock` command is run for it
 - **THEN** the right password signs that user in immediately from any of them
 
+### Requirement: Repeated failed sign-ins lock the address
+After 20 failed password sign-ins from one address within an hour, whatever usernames were tried, including ones that
+match no account, the system SHALL refuse password sign-ins from that address for an hour, for every username, even
+with the right password, with the same message as for wrong credentials. Attempts refused by this lock SHALL NOT
+extend it. Other addresses SHALL NOT be affected. The lock SHALL survive a restart.
+
+#### Scenario: Lock after failures with many usernames
+- **WHEN** 20 password sign-ins fail from one address within an hour, each for a different username, some matching no
+  account, and the right password for an account is then submitted from that address within the hour
+- **THEN** the user is not signed in, and the message is the same as for wrong credentials
+
+#### Scenario: Below the threshold
+- **WHEN** 19 password sign-ins fail from one address within an hour, never 3 in a row for the same username, and the
+  right password for an account is then submitted from that address
+- **THEN** the user is signed in
+
+#### Scenario: Failures spread over more than an hour
+- **WHEN** 20 password sign-ins fail from one address, more than an hour passing between the first and the last
+- **THEN** the right password for an account then signs its user in from that address
+
+#### Scenario: Other address unaffected
+- **WHEN** an address is locked and the right password is submitted from another address
+- **THEN** the user is signed in
+
+#### Scenario: Same IPv6 block
+- **WHEN** two IPv6 addresses sharing their first 64 bits make 20 failed password sign-ins within an hour between
+  them, and the right password is then submitted from one of them
+- **THEN** the user is not signed in
+
+#### Scenario: Address lock expires
+- **WHEN** an hour has passed since the failure that locked an address
+- **THEN** the right password signs the user in from that address
+
+#### Scenario: Refused attempts don't extend the lock
+- **WHEN** an address is locked, more password sign-ins are submitted from it during the hour, and the hour since the
+  failure that locked it then passes
+- **THEN** the right password signs the user in from that address
+
+#### Scenario: Passkey and link still work
+- **WHEN** an address is locked and a user signs in from it with a passkey or with a valid sign-in link
+- **THEN** the user is signed in
+
+#### Scenario: Address lock survives a restart
+- **WHEN** an address is locked and the server restarts within the hour
+- **THEN** the right password from that address still does not sign the user in
+
 ### Requirement: Long-lived sessions
 A session SHALL stay valid until a configurable duration, 30 days by default, passes without any request from it, so
 residents who use the wiki on their own devices do not have to sign in again.
@@ -90,9 +136,10 @@ The system SHALL let a signed-in user sign out, ending their session on that dev
 
 ### Requirement: Accounts managed from the command line
 The application binary SHALL provide `user` commands to add an account (username and display name), list accounts
-with their state, set an account's password, disable and enable an account, lift a lock, and print a one-time sign-in
-link for an account. They SHALL work while the server is running. There SHALL be no self-registration and no account
-management in the web interface beyond a user's own password and passkeys.
+with their state, set an account's password, disable and enable an account, lift a username's locks, lift an
+address's lock, and print a one-time sign-in link for an account. They SHALL work while the server is running. There
+SHALL be no self-registration and no account management in the web interface beyond a user's own password and
+passkeys.
 
 #### Scenario: Add an account
 - **WHEN** `user add` is run with an unused username and a display name, and a password is entered
@@ -122,6 +169,15 @@ management in the web interface beyond a user's own password and passkeys.
 #### Scenario: Print a sign-in link
 - **WHEN** `user link` is run for an enabled account
 - **THEN** it prints a one-time sign-in link for that account
+
+#### Scenario: Unlock an address
+- **WHEN** an address is locked and `user unlock-address` is run with it, or with any IPv6 address in the same first
+  64 bits
+- **THEN** the right password signs a user in from that address immediately, and its earlier failures no longer count
+
+#### Scenario: Unlock an invalid address
+- **WHEN** `user unlock-address` is run with something that is not an IP address
+- **THEN** the command fails and says the address is not valid
 
 ### Requirement: Passwords never on the command line
 The `user` commands SHALL read passwords from the terminal without echoing them, or from standard input when it is
@@ -309,9 +365,10 @@ Existing passwords SHALL keep working.
 
 ### Requirement: Security events logged
 The system SHALL write a line to its log for each sign-in and failed sign-in, with the method (password, passkey or
-link) and the address; a lock starting; a request refused by the request limit or the password-check limit; a sign-in
-link opened when not valid; a passkey added or removed; and a password changed. A line SHALL name the account when one
-is concerned, and SHALL NOT contain passwords, link tokens, or usernames typed that match no account.
+link) and the address; a lock of a username or of an address starting; a request refused by the request limit or the
+password-check limit; a sign-in link opened when not valid; a passkey added or removed; and a password changed. A line
+SHALL name the account when one is concerned, and SHALL NOT contain passwords, link tokens, or usernames typed that
+match no account.
 
 #### Scenario: Failed sign-in
 - **WHEN** a sign-in with a wrong password fails for an existing username
@@ -326,3 +383,7 @@ is concerned, and SHALL NOT contain passwords, link tokens, or usernames typed t
 #### Scenario: Link used
 - **WHEN** a user signs in with a sign-in link
 - **THEN** the log has a line saying they signed in with a link, with the address, and without the link's token
+
+#### Scenario: Address lock starts
+- **WHEN** a failed password sign-in locks an address
+- **THEN** the log has a line saying an address lock started, with the address, and without the username typed
